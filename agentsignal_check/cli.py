@@ -56,7 +56,7 @@ def main(argv=None):
     c.add_argument("--exclude", action="append", default=[], metavar="GLOB", help="--scan: skip matching paths (repeatable)")
     c.add_argument("--include-tests", action="store_true", help="--scan: also scan test_*.py / *_test.py")
     c.add_argument("--strict", action="store_true", help="--scan: exit 1 on medium findings too")
-    c.add_argument("--verbose", action="store_true", help="--scan: also show low-confidence findings")
+    c.add_argument("--verbose", action="store_true", help="--scan: also show low-confidence findings and OK/INFO notes")
     c.add_argument("--upload", action="store_true", help="Pro: upload the JSON report (needs AGENTSIGNAL_API_KEY)")
     c.add_argument("--upload-strict", action="store_true", help="with --upload: exit 3 if the upload fails")
     a = p.parse_args(argv)

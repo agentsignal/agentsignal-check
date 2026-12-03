@@ -171,6 +171,6 @@ def test_skip_rows_print_no_fix_link():
     assert "fix →" not in card.render_html(rep, "t")
 
 
-def test_version_is_0_4_0():
+def test_version_is_0_4_1():
     import agentsignal_check
-    assert agentsignal_check.__version__ == "0.4.0"
+    assert agentsignal_check.__version__ == "0.4.1"

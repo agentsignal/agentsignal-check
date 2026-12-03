@@ -15,7 +15,8 @@ DEFAULT_SKIP_DIRS = {".venv", "venv", "node_modules", "site-packages", ".git", "
 FRAMEWORKS = ("langgraph", "openai-agents")
 FROZEN = {"google.adk": "google-adk", "ai": None}
 SUPPRESS_RE = re.compile(r"#\s*agentsignal:\s*ignore(?:\[([A-Za-z0-9_,\s]*)\])?")
-RANK = {"high": 3, "medium": 2, "low": 1}
+RANK = {"high": 3, "medium": 2, "low": 1, "info": 0, "ok": 0}
+QUIET = {"low", "info", "ok"}     # hidden by default; never fail the scan, even with --strict
 # Cheap pre-filter on the raw bytes, before decoding/parsing: a file can only be scanned (or reported as a
 # frozen framework) if it imports langgraph / agents / google.adk. Matches `import x`, `import a, x.b`,
 # `from x import ...` and `from x.y import ...` at any indentation (imports inside try/if/def count).
@@ -38,7 +39,7 @@ class Finding:
     message: str
     fix_url: str
     short: str = ""
-    group: str = "rerun"     # rerun | handler | persist
+    group: str = "rerun"     # rerun | handler | persist | version | oai_version
     def_line: int = 0
     effect_full: str | None = None
 
@@ -314,29 +315,39 @@ def _src_label(path, root="."):
         return path
 
 
-def project_versions(lg_paths, root="."):
-    """frameworks[...] version info. langgraph: the project-resolved version of the scanned files, found with
-    the same lookup AS106-AS108 use (nearest uv.lock > requirements*.txt > pyproject.toml, up to the repo root).
-    With no pin or lockfile it says "version unknown (no pin found)" (version/source null); a bare `langgraph`
-    requirement says "unpinned" (version/spec null, source = that file); the version installed next to the
-    scanner is never shown. openai-agents has no project lookup yet, so no version is claimed for it."""
+def _version_entries(paths, lookup, root):
+    groups = {}
+    for ap in paths:
+        v = lookup(ap)
+        key = (v.version, v.spec, v.source) if v.source else None
+        groups.setdefault(key, [v, 0])[1] += 1
+    entries = []
+    for key, (v, n) in sorted(groups.items(), key=lambda kv: (-kv[1][1], str(kv[0]))):
+        if key is None:     # no pin / lockfile (and, for openai-agents, not installed)
+            entries.append({"version": None, "spec": None, "source": None,
+                            "label": "version unknown (no pin found)", "what": None, "files": n})
+        elif v.source == "installed":
+            entries.append({"version": v.version, "spec": None, "source": "installed", "base": "installed",
+                            "what": v.what, "files": n})
+        else:
+            entries.append({"version": v.version, "spec": v.spec, "source": _src_label(v.source, root),
+                            "base": os.path.basename(v.source), "what": v.what, "files": n})
+    return entries
+
+
+def project_versions(lg_paths, root=".", oai_paths=()):
+    """frameworks[...] version info, found with the same lookup the version-aware rules use (nearest uv.lock >
+    requirements*.txt > pyproject.toml, up to the repo root). langgraph (AS106-AS108): with no pin or lockfile it
+    says "version unknown (no pin found)" (version/source null); a bare `langgraph` requirement says "unpinned"
+    (version/spec null, source = that file); the version installed next to the scanner is never shown.
+    openai-agents (AS205): the same, except that with no pin or lockfile the installed openai-agents is used and
+    shown as `openai-agents <ver> (installed)` (source "installed"); not installed either: "version unknown"."""
     from . import versions
     out = {}
     if lg_paths:
-        groups = {}
-        for ap in lg_paths:
-            v = versions.langgraph_version(ap)
-            key = (v.version, v.spec, v.source) if v.source else None
-            groups.setdefault(key, [v, 0])[1] += 1
-        entries = []
-        for key, (v, n) in sorted(groups.items(), key=lambda kv: (-kv[1][1], str(kv[0]))):
-            if key is None:     # no pin / lockfile: never substitute the scanner's own install
-                entries.append({"version": None, "spec": None, "source": None,
-                                "label": "version unknown (no pin found)", "what": None, "files": n})
-            else:
-                entries.append({"version": v.version, "spec": v.spec, "source": _src_label(v.source, root),
-                                "base": os.path.basename(v.source), "what": v.what, "files": n})
-        out["langgraph"] = entries
+        out["langgraph"] = _version_entries(lg_paths, versions.langgraph_version, root)
+    if oai_paths:
+        out["openai-agents"] = _version_entries(oai_paths, versions.openai_agents_version, root)
     return out
 
 
@@ -369,7 +380,7 @@ def scan(root, framework="auto", effect_names=(), excludes=(), include_tests=Fal
     findings, skipped, fw_files = [], [], {}
     suppressed = {"inline": 0, "config": 0}
     nfiles = 0
-    lg_paths, builds = [], set()
+    lg_paths, oai_paths, builds = [], [], set()
     for ap, rel in iter_files(root, excludes, include_tests):
         nfiles += 1
         disp = display_path(root, rel)
@@ -402,8 +413,7 @@ def scan(root, framework="auto", effect_names=(), excludes=(), include_tests=Fal
             builds.add(disp)
         for fw in sorted(fws):
             fw_files[fw] = fw_files.get(fw, 0) + 1
-            if fw == "langgraph":
-                lg_paths.append(ap)
+            (lg_paths if fw == "langgraph" else oai_paths).append(ap)
             mod = lg if fw == "langgraph" else oai
             for f in mod.run(fctx, clf):
                 if f.rule in ignore:
@@ -414,19 +424,15 @@ def scan(root, framework="auto", effect_names=(), excludes=(), include_tests=Fal
                     continue
                 findings.append(f)
     findings.sort(key=lambda f: (f.file, f.line, f.col, f.rule))
-    # Project versions only: the version installed next to the scanner is never reported as the project's.
-    proj = project_versions(lg_paths, root)
+    # Project versions; the scanner's own install is never reported as langgraph's (openai-agents: only with no pin).
+    proj = project_versions(lg_paths, root, oai_paths)
     frameworks, labels = {}, {}
     for fw, n in sorted(fw_files.items()):
-        if fw in proj:
-            top = proj[fw][0]
-            info = {"files": n, "version": top["version"], "spec": top["spec"], "source": top["source"]}
-            if len(proj[fw]) > 1:
-                info["versions"] = [{k: e[k] for k in ("version", "spec", "source", "files")} for e in proj[fw]]
-            labels[fw] = f"{fw} " + version_label(proj[fw])
-        else:       # openai-agents: no project lookup yet -> no version claimed
-            info = {"files": n, "version": None, "spec": None, "source": None}
-            labels[fw] = fw
+        top = proj[fw][0]
+        info = {"files": n, "version": top["version"], "spec": top["spec"], "source": top["source"]}
+        if len(proj[fw]) > 1:
+            info["versions"] = [{k: e[k] for k in ("version", "spec", "source", "files")} for e in proj[fw]]
+        labels[fw] = f"{fw} " + version_label(proj[fw])
         frameworks[fw] = info
     return {
         "files": nfiles,
@@ -450,7 +456,7 @@ def exit_code(result, strict=False):
     """1 if any high finding (or, with --strict, any medium/high finding); else 0.
     Unparseable files are listed under `skipped` and never fail the scan."""
     fs = result["_findings"]
-    if any(f.confidence == "high" for f in fs) or (strict and any(f.confidence != "low" for f in fs)):
+    if any(f.confidence == "high" for f in fs) or (strict and any(f.confidence not in QUIET for f in fs)):
         return 1
     return 0
 
@@ -458,20 +464,20 @@ def exit_code(result, strict=False):
 def rerun_count(result):
     """Distinct functions (not findings) in the 're-run on resume' group, low confidence excluded."""
     return len({(f.file, f.def_line, f.function) for f in result["_findings"]
-                if f.group == "rerun" and f.confidence != "low"})
+                if f.group == "rerun" and f.confidence not in QUIET})
 
 
 CLEAN_LINE = "No re-run risks found by static scan."
 
 
 def is_clean(result):
-    """Nothing at medium/high confidence (low-confidence findings are hidden by default)."""
-    return not any(f.confidence != "low" for f in result["_findings"])
+    """Nothing at medium/high confidence (low-confidence and OK/INFO findings are hidden by default)."""
+    return not any(f.confidence not in QUIET for f in result["_findings"])
 
 
 def rerun_verb(result):
     """'will' when a high-confidence re-run finding exists, 'may' when they are all medium."""
-    rr = [f for f in result["_findings"] if f.group == "rerun" and f.confidence != "low"]
+    rr = [f for f in result["_findings"] if f.group == "rerun" and f.confidence not in QUIET]
     return "will" if any(f.confidence == "high" for f in rr) else "may"
 
 
@@ -481,7 +487,7 @@ def summary_line(result):
         return CLEAN_LINE
     n = rerun_count(result)
     if n == 0:
-        k = sum(1 for f in result["_findings"] if f.confidence != "low")
+        k = sum(1 for f in result["_findings"] if f.confidence not in QUIET)
         return (f"No tool re-run risks; {k} other finding{'' if k == 1 else 's'} above. "
                 f"{links.SCAN_FIX_LABEL}: {links.scan_fix_url()}")
     return (f"{n} tool{'' if n == 1 else 's'} {rerun_verb(result)} re-run on resume. "
@@ -504,9 +510,15 @@ GROUPS = [
     ("handler", ("approval handler can be delivered twice", "approval handlers can be delivered twice")),
     ("persist", ("approval may be lost on restart", "approvals may be lost on restart")),
     ("version", ("place hits a known langgraph bug for your version", "places hit known langgraph bugs for your version")),
+    ("oai_version", ("place hits a known openai-agents bug for your version",
+                     "places hit known openai-agents bugs for your version")),
 ]
 VERSION_RULES = ("AS106", "AS107", "AS108")
 VERSION_NOTE = "These langgraph bugs are fixed in 1.2.16; pin langgraph>=1.2.16."
+OAI_VERSION_RULES = ("AS205",)
+OAI_VERSION_NOTE = "These openai-agents#6072 sticky-approval bugs are fixed in 0.26.2; pin openai-agents>=0.26.2."
+OAI_OK_HEADING = ("place uses sticky approvals; your openai-agents version has the #6072 fix",
+                  "places use sticky approvals; your openai-agents version has the #6072 fix")
 
 
 def _module_of(path):
@@ -528,7 +540,7 @@ def _fit(text, width):
 
 
 def render_text(result, verbose=False):
-    fs = [f for f in result["_findings"] if verbose or f.confidence != "low"]
+    fs = [f for f in result["_findings"] if verbose or f.confidence not in QUIET]
     labels = result.get("_labels") or {}
     det = ", ".join(labels.get(fw, fw) for fw in result["frameworks"])
     out = [f"agentsignal scan  {result['_root']}  {'detected: ' + det if det else '(no supported framework detected)'}", ""]
@@ -549,6 +561,10 @@ def render_text(result, verbose=False):
         if gid == "version" and not all(f.confidence == "high" for f in gfs):
             # the version isn't known to be affected (no pin, open range): it may hit them, not "hits" (C2)
             one, many = "place may hit a known langgraph bug", "places may hit known langgraph bugs"
+        if gid == "oai_version" and all(f.confidence in QUIET for f in gfs):
+            one, many = OAI_OK_HEADING
+        elif gid == "oai_version" and not all(f.confidence == "high" for f in gfs if f.confidence not in QUIET):
+            one, many = "place may hit a known openai-agents bug", "places may hit known openai-agents bugs"
         k = len({(f.file, f.def_line, f.function) for f in gfs})
         out.append(f"{k} {one}:" if k == 1 else f"These {k} {many}:")
         for f in gfs:
@@ -564,11 +580,16 @@ def render_text(result, verbose=False):
                 out.append(f"{num}{f.function:<{fn_w}} {loc:<{loc_w}} {tail}".rstrip())
         if any(f.rule in VERSION_RULES for f in gfs):
             out.append(f"  {VERSION_NOTE}")     # the pin note is cut from the column above; say it once here
+        if any(f.rule in OAI_VERSION_RULES and f.confidence not in QUIET for f in gfs):
+            out.append(f"  {OAI_VERSION_NOTE}")
         out.append("")
-    hidden = len(result["_findings"]) - len(fs)
+    quiet = [] if verbose else [f.confidence for f in result["_findings"] if f.confidence in QUIET]
+    hidden, notes = quiet.count("low"), len(quiet) - quiet.count("low")
     tail = []
     if hidden:
         tail.append(f"{hidden} low-confidence finding{'s' if hidden != 1 else ''} hidden (use --verbose or --json).")
+    if notes:
+        tail.append(f"{notes} OK/INFO note{'s' if notes != 1 else ''} hidden (use --verbose or --json).")
     if result["suppressed"]:
         tail.append(f"{result['suppressed']} suppressed")
     for s_ in result["skipped"]:
