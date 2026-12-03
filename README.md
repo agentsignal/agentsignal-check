@@ -30,7 +30,7 @@ agentsignal check --scan ./my_agent --format json  # or --json
 ```
 
 ```
-agentsignal scan  ./my_agent  detected: langgraph 1.2.16 (requirements.txt), openai-agents
+agentsignal scan  ./my_agent  detected: langgraph 1.2.16 (requirements.txt), openai-agents 0.26.2 (requirements.txt)
 
 These 2 tools will re-run on resume:
   1. pay            my_agent/graph.py:9    payments.charge() runs before interrupt() at :10 AS101 high
@@ -51,7 +51,9 @@ The langgraph version in the header is your project's, from the same lookup the 
 | listed with no version (`langgraph`, Poetry `"*"`) | `langgraph unpinned (requirements.txt)` | `null` / `null` / `"requirements.txt"` |
 | not listed anywhere, no lockfile | `langgraph version unknown (no pin found)` | `null` / `null` / `null` |
 
-`source` is relative to the scan root (for a single file, its directory), the same in the header and in `--json`. When files in one scan resolve to different pins (a monorepo), the header lists each distinct version once with its files (`langgraph 1.2.15 (a/requirements.txt, b/requirements.txt), 1.2.16 (c/requirements.txt)`), and `--json` adds `versions` with one entry per pin file. openai-agents is shown without a version (no project lookup yet).
+`source` is relative to the scan root (for a single file, its directory), the same in the header and in `--json`. When files in one scan resolve to different pins (a monorepo), the header lists each distinct version once with its files (`langgraph 1.2.15 (a/requirements.txt, b/requirements.txt), 1.2.16 (c/requirements.txt)`), and `--json` adds `versions` with one entry per pin file.
+
+openai-agents uses the same lookup and the same header / `--json` shapes (`openai-agents 0.26.2 (requirements.txt)`), with one difference: when the project has no pin or lockfile for it, the scan falls back to the openai-agents installed next to agentsignal and says so (`openai-agents 0.26.2 (installed)`, `--json` `source: "installed"`). A pin, range or lockfile always wins over the install. With no pin and no install it shows `openai-agents version unknown (no pin found)`. langgraph never uses the install.
 
 | Rule | Framework | Confidence | Flags |
 |---|---|---|---|
@@ -67,8 +69,20 @@ The langgraph version in the header is your project's, from the same lookup the 
 | AS202 | OpenAI Agents | medium | the same for a tool without `needs_approval` |
 | AS203 | OpenAI Agents | medium | `RunState.from_json/from_string` + approve/run in a handler with no processed-id check |
 | AS204 | OpenAI Agents | low | approval tools whose RunState is never saved with `to_json()`/`to_string()` (shown with `--verbose`/`--json`) |
+| AS205 | OpenAI Agents, by version | high / medium / ok + info | a sticky `approve(..., always_approve=True)` or `reject(..., always_reject=True)` in the same file as a per-call `approve`/`reject`: a per-call decision can be lost ([openai-agents#6072](https://github.com/openai/openai-agents-python/issues/6072), fixed in PR 6293, released in 0.26.2) |
 
 AS106–AS108 are version-aware. The scan reads the langgraph version from the nearest `uv.lock` (resolved version), `requirements*.txt` or `pyproject.toml` at or above each file (up to the repo root). They're high when the project pins or resolves langgraph < 1.2.16, medium with the note "fixed in 1.2.16; pin >=1.2.16" when no version is found, langgraph is unpinned, or only an open range is given, and not reported when it requires >= 1.2.16. AS101 is unconditional. In the terminal, AS107/AS108 are grouped under "These N places hit known langgraph bugs for your version" only when every one is high (your pin is affected); otherwise the heading says "may hit known langgraph bugs". Every group with an AS106–AS108 finding ends with the line `These langgraph bugs are fixed in 1.2.16; pin langgraph>=1.2.16.`
+
+AS205 is version-aware too, keyed on the project's pinned or resolved openai-agents (or the installed one when there is no pin; see above):
+
+| openai-agents | Verdict | Confidence | Exit code |
+|---|---|---|---|
+| 0.26.0 or older (0.24.0 included) | `UNSAFE`: a rejected call can run after a later `always_approve` of the same tool | high | 1 |
+| 0.26.1 | `WARN`: fail-safe; `approve` then `always_reject` loses the earlier approval, so nothing runs | medium | 0 (1 with `--strict`) |
+| 0.26.2 or newer | `OK` (per-call decisions preserved) plus `INFO` (RunState is saved as schema 1.26, which 0.26.1 cannot load: rolling back strands pending-approval snapshots) | ok / info, shown with `--verbose`/`--json` | 0, even with `--strict` |
+| unknown (no pin and not installed, unpinned, or an open range such as `>=0.24`) | `WARN: openai-agents version unknown ...` | medium | 0 (1 with `--strict`) |
+
+The counts in each message come from an offline retest (ScriptedModel, N=30 per cell). UNSAFE, WARN and unknown findings are grouped under their own heading and end with `These openai-agents#6072 sticky-approval bugs are fixed in 0.26.2; pin openai-agents>=0.26.2.` (never the langgraph note). Suppress with `# agentsignal: ignore[AS205]` on the sticky call's line.
 
 Idempotency evidence: a kwarg named `idempotency_key`, `idempotencyKey`, `request_id`, `dedupe_key` or `client_token`; a `key=` built from a run, thread, call or tool-call id (or a stable hash of one); an `Idempotency-Key` header; or a `@ledger`, `@once`, `@idempotent` or `@side_effect_ledger` decorator. A key from `uuid4()`, `time.time()` or `random` is flagged as "key is random per call".
 
